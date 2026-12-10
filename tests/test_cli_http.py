@@ -111,6 +111,34 @@ class TestCliAndHttp(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_direct_http_trial_install_status_and_takeover(self) -> None:
+        ledger = RuleWalLedger(":memory:")
+        try:
+            auditor = TowReconcileAuditor(ledger)
+            st_install, body_install = dispatch_http(
+                auditor,
+                "POST",
+                "/api/v1/aramid/trials",
+                json.dumps({"rule": {"version_id": "bath-v1.5-trial", "draw_scale": 0.2}}).encode("utf-8"),
+            )
+            self.assertEqual(st_install, 200)
+            self.assertTrue(body_install["candidate_installed"])
+            self.assertEqual(body_install["candidate_rule"]["version_id"], "bath-v1.5-trial")
+
+            st_get, body_get = dispatch_http(auditor, "GET", "/api/v1/aramid/trials")
+            self.assertEqual(st_get, 200)
+            self.assertEqual(body_get["evidence"]["batches_seen"], 0)
+
+            # Not enough evidence yet -> takeover must be refused, rule unchanged.
+            st_to, body_to = dispatch_http(
+                auditor, "POST", "/api/v1/aramid/trials/takeover", b"{}"
+            )
+            self.assertEqual(st_to, 409)
+            self.assertEqual(body_to["error"], "not_ready")
+            self.assertEqual(ledger.get_snapshot().rule_version, "bath-v1.0")
+        finally:
+            ledger.close()
+
     def test_cli_demo_and_fault_replay(self) -> None:
         buf_demo = io.StringIO()
         with contextlib.redirect_stdout(buf_demo):

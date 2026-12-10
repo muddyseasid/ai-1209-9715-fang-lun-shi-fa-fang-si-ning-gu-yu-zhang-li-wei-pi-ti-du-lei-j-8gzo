@@ -12,5 +12,21 @@
   "quarantine_z": 4.2,
   "long_tail_z": 2.4,
   "decimal_prec": 34,
-  "initial_weights": [0.12, -0.08, 0.15, 0.05]
+  "initial_weights": [0.12, -0.08, 0.15, 0.05],
+  "trial_candidate": {
+    "version_id": "bath-v1.5-trial",
+    "draw_scale": 1.08,
+    "replenish_threshold": 0.68,
+    "dilute_threshold": 0.3,
+    "quarantine_z": 5.0,
+    "long_tail_z": 3.0
+  },
+  "trial_policy": {
+    "min_batches": 12,
+    "min_rare_witnesses": 3,
+    "min_risk_edge": 0.02,
+    "max_shadow_false_positives": 0,
+    "min_false_positive_reduction": 1,
+    "rare_risk_threshold": 0.62
+  }
 }

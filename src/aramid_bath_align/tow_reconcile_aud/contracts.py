@@ -47,6 +47,14 @@ class ReconcileReport:
     canonical_checksum: str
     weights: tuple[float, ...]
     detail: str
+    trial_active: bool = False
+    trial_candidate_rule_version: str = ""
+    shadow_bath_action: str = ""
+    shadow_risk_score: float = 0.0
+    shadow_risk_delta: float = 0.0
+    trial_advisory: str = ""
+    takeover_ready: bool = False
+    takeover_promoted: bool = False
 
 
 @dataclass(frozen=True, slots=True)

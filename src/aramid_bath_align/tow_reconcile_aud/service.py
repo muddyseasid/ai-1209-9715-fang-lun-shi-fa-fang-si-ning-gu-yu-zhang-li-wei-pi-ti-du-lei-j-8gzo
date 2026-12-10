@@ -4,15 +4,23 @@ import hashlib
 import json
 
 from aramid_bath_align.aramid_rule_wal.contracts import (
+    BathRuleSpec,
     CommitCheckpointRequest,
     LedgerConflictError,
     RollbackResult,
 )
 from aramid_bath_align.aramid_rule_wal.service import RuleWalLedger
+from aramid_bath_align.aramid_shadow_trial.contracts import (
+    PromotionDecision,
+    ShadowTrialOutcome,
+    TrialStatus,
+)
+from aramid_bath_align.aramid_shadow_trial.service import ShadowTrialEvaluator
 from aramid_bath_align.bath_decimal_red.service import BathDecimalReducer
 from aramid_bath_align.coag_batch_ingest.contracts import WindowPolicy
 from aramid_bath_align.coag_batch_ingest.service import CoagBatchIngestor
 from aramid_bath_align.draft_grad_accum.service import DraftGradAccumulator
+from aramid_bath_align.filament_break_gate.contracts import GateDecision
 from aramid_bath_align.filament_break_gate.service import FilamentBreakGate
 from aramid_bath_align.tow_pad_masker.service import TowPadMasker
 from aramid_bath_align.tow_reconcile_aud.contracts import (
@@ -41,6 +49,8 @@ class TowReconcileAuditor:
         reducer: BathDecimalReducer | None = None,
         accumulator: DraftGradAccumulator | None = None,
         gate: FilamentBreakGate | None = None,
+        trial_evaluator: ShadowTrialEvaluator | None = None,
+        auto_takeover: bool = True,
     ) -> None:
         self._ledger = ledger
         self._ingestor = ingestor or CoagBatchIngestor()
@@ -48,10 +58,153 @@ class TowReconcileAuditor:
         self._reducer = reducer or BathDecimalReducer()
         self._accumulator = accumulator or DraftGradAccumulator()
         self._gate = gate or FilamentBreakGate()
+        self._trial = trial_evaluator or ShadowTrialEvaluator()
+        self._auto_takeover = auto_takeover
 
     @property
     def ledger(self) -> RuleWalLedger:
         return self._ledger
+
+    def install_trial_candidate(self, rule: BathRuleSpec, ts_ms: int = 0) -> BathRuleSpec:
+        """Install a candidate rule for batch-entry shadow trials (non-activating)."""
+        snap = self._ledger.get_snapshot()
+        self._ledger.install_trial_candidate(rule, incumbent_version=snap.rule_version, ts_ms=ts_ms)
+        return rule
+
+    def trial_status(self) -> TrialStatus:
+        """Return installed candidate, accumulated evidence, and last outcome."""
+        candidate = self._ledger.active_trial_candidate()
+        snap = self._ledger.get_snapshot()
+        if candidate is None:
+            return TrialStatus(candidate_installed=False, candidate_rule=None, evidence=None, last_outcome=None)
+        evidence = self._ledger.get_trial_evidence(candidate.candidate_version, incumbent_revision=snap.revision)
+        last = self._ledger.last_trial_outcome()
+        outcome = None
+        if last is not None:
+            outcome = ShadowTrialOutcome(
+                batch_id=str(last["batch_id"]),
+                incumbent_rule_version=str(last["incumbent_version"]),
+                candidate_rule_version=str(last["candidate_version"]),
+                official_bath_action=str(last["official_action"]),
+                shadow_bath_action=str(last["shadow_action"]),
+                incumbent_risk_score=float(last["incumbent_risk"]),
+                shadow_risk_score=float(last["shadow_risk"]),
+                risk_delta=float(last["incumbent_risk"]) - float(last["shadow_risk"]),
+                is_rare_condition=bool(last["is_rare"]),
+                official_false_positive=bool(last["official_false_positive"]),
+                shadow_false_positive=bool(last["shadow_false_positive"]),
+                valid_count=int(last["valid_count"]),
+                elapsed_ms=float(last["elapsed_ms"]),
+                peak_memory_kib=float(last["peak_memory_kib"]),
+                advisory_only=True,
+            )
+        return TrialStatus(
+            candidate_installed=True,
+            candidate_rule=candidate.rule,
+            evidence=evidence,
+            last_outcome=outcome,
+        )
+
+    def trial_decision(self, evidence, candidate_version: str):
+        """Public wrapper to evaluate the promotion gate for a candidate."""
+        return self._trial.decide_promotion(evidence, candidate_version)
+
+    def _evaluate_shadow_trial(
+        self,
+        ingested,
+        snapshot,
+        official_decision: GateDecision,
+    ) -> tuple[str, ShadowTrialOutcome] | None:
+        """Pure trial computation at batch entry; no persistence, advisory only."""
+        candidate = self._ledger.active_trial_candidate()
+        if candidate is None or candidate.candidate_version == snapshot.rule_version:
+            return None
+        # A candidate is bound to the incumbent it was installed against. Once the
+        # active rule changes (manual publish/rollback), it is no longer comparable.
+        if candidate.incumbent_version != snapshot.rule_version:
+            return None
+        try:
+            outcome, _ = self._trial.evaluate(
+                ingested=ingested,
+                incumbent_snapshot=snapshot,
+                candidate_rule=candidate.rule,
+                official_decision=official_decision,
+            )
+        except ValueError:
+            return None
+        return candidate.candidate_version, outcome
+
+    def _record_trial(
+        self,
+        candidate_version: str,
+        outcome: ShadowTrialOutcome,
+        snapshot,
+        ts_ms: int,
+    ) -> PromotionDecision:
+        """Persist evidence for a batch that officially committed (non-dedup)."""
+        evidence = self._ledger.record_trial_evidence(
+            candidate_version=candidate_version,
+            incumbent_rule_version=snapshot.rule_version,
+            incumbent_revision=snapshot.revision,
+            incumbent_risk=outcome.incumbent_risk_score,
+            shadow_risk=outcome.shadow_risk_score,
+            is_rare=outcome.is_rare_condition,
+            batch_id=outcome.batch_id,
+            official_false_positive=outcome.official_false_positive,
+            shadow_false_positive=outcome.shadow_false_positive,
+            ts_ms=ts_ms,
+        )
+        self._ledger.record_trial_outcome(
+            {
+                "batch_id": outcome.batch_id,
+                "candidate_rule_version": outcome.candidate_rule_version,
+                "incumbent_rule_version": outcome.incumbent_rule_version,
+                "official_bath_action": outcome.official_bath_action,
+                "shadow_bath_action": outcome.shadow_bath_action,
+                "incumbent_risk_score": outcome.incumbent_risk_score,
+                "shadow_risk_score": outcome.shadow_risk_score,
+                "is_rare_condition": outcome.is_rare_condition,
+                "official_false_positive": outcome.official_false_positive,
+                "shadow_false_positive": outcome.shadow_false_positive,
+                "valid_count": outcome.valid_count,
+                "elapsed_ms": outcome.elapsed_ms,
+                "peak_memory_kib": outcome.peak_memory_kib,
+            },
+            ts_ms=ts_ms,
+        )
+        return self._trial.decide_promotion(evidence, candidate_version)
+
+    def _attempt_takeover(
+        self,
+        decision: PromotionDecision,
+        expected_revision: int,
+        ts_ms: int,
+    ) -> tuple[bool, str]:
+        """Promote candidate atomically; on any failure the incumbent stays active."""
+        if not decision.ready:
+            return False, decision.reason
+        try:
+            self._ledger.promote_trial_candidate(
+                candidate_version=decision.candidate_rule_version,
+                expected_revision=expected_revision,
+                ts_ms=ts_ms,
+            )
+            return True, "takeover_committed"
+        except Exception as exc:
+            # Promote is transactional: any failure leaves the incumbent pointer
+            # untouched, so the old rule keeps serving traffic.
+            try:
+                self._ledger.record_audit_event(
+                    event_type="TRIAL_TAKEOVER_ABORTED",
+                    revision=expected_revision,
+                    rule_version=decision.incumbent_rule_version,
+                    batch_id="",
+                    summary={"candidate": decision.candidate_rule_version, "error": str(exc)},
+                    ts_ms=ts_ms,
+                )
+            except Exception:
+                pass
+            return False, f"takeover_aborted: {exc}"
 
     def process_batch(self, request: BatchProcessRequest) -> ReconcileReport:
         """Execute full aramid bath pipeline and persist reconciliation audit."""
@@ -164,6 +317,18 @@ class TowReconcileAuditor:
                 detail=gate_decision.reason,
             )
 
+        # Shadow trial is computed at the batch entry after the official verdict
+        # is known. Official verdict (bath_action) and weight update stay on the
+        # incumbent rule; evidence is persisted only after the official commit
+        # actually advances (not on idempotent replays).
+        trial = self._evaluate_shadow_trial(
+            ingested=ingested,
+            snapshot=snapshot,
+            official_decision=gate_decision,
+        )
+        trial_candidate_version = trial[0] if trial is not None else ""
+        trial_outcome = trial[1] if trial is not None else None
+
         audit_summary = {
             "pre_checksum": pre_digest,
             "canonical_checksum": reduced.canonical_checksum,
@@ -178,6 +343,18 @@ class TowReconcileAuditor:
             "mean_risk_score": round(reduced.mean_risk_score, 8),
             "l2_param_delta": round(step.l2_param_delta, 10),
         }
+        if trial_outcome is not None:
+            audit_summary["trial"] = {
+                "candidate": trial_outcome.candidate_rule_version,
+                "official_action": trial_outcome.official_bath_action,
+                "shadow_action": trial_outcome.shadow_bath_action,
+                "shadow_risk": round(trial_outcome.shadow_risk_score, 8),
+                "risk_delta": round(trial_outcome.risk_delta, 8),
+                "rare": trial_outcome.is_rare_condition,
+                "official_false_positive": trial_outcome.official_false_positive,
+                "shadow_false_positive": trial_outcome.shadow_false_positive,
+            }
+
         commit_res = self._ledger.commit_checkpoint(
             CommitCheckpointRequest(
                 batch_id=request.batch_id,
@@ -193,6 +370,29 @@ class TowReconcileAuditor:
                 created_at_ms=request.created_at_ms,
             )
         )
+
+        takeover_promoted = False
+        takeover_advisory = ""
+        trial_decision = None
+        if trial_outcome is not None and not commit_res.deduplicated:
+            trial_decision = self._record_trial(
+                candidate_version=trial_candidate_version,
+                outcome=trial_outcome,
+                snapshot=snapshot,
+                ts_ms=request.created_at_ms,
+            )
+        if (
+            trial_decision is not None
+            and trial_decision.ready
+            and not commit_res.deduplicated
+            and self._auto_takeover
+        ):
+            takeover_promoted, takeover_advisory = self._attempt_takeover(
+                decision=trial_decision,
+                expected_revision=commit_res.revision,
+                ts_ms=request.created_at_ms,
+            )
+
         return ReconcileReport(
             batch_id=request.batch_id,
             committed=not commit_res.deduplicated,
@@ -216,6 +416,16 @@ class TowReconcileAuditor:
             canonical_checksum=reduced.canonical_checksum,
             weights=commit_res.weights,
             detail=gate_decision.reason,
+            trial_active=trial_outcome is not None,
+            trial_candidate_rule_version=(
+                trial_outcome.candidate_rule_version if trial_outcome is not None else ""
+            ),
+            shadow_bath_action=trial_outcome.shadow_bath_action if trial_outcome is not None else "",
+            shadow_risk_score=trial_outcome.shadow_risk_score if trial_outcome is not None else 0.0,
+            shadow_risk_delta=trial_outcome.risk_delta if trial_outcome is not None else 0.0,
+            trial_advisory=takeover_advisory,
+            takeover_ready=bool(trial_decision and trial_decision.ready),
+            takeover_promoted=takeover_promoted,
         )
 
     def rollback_policy(

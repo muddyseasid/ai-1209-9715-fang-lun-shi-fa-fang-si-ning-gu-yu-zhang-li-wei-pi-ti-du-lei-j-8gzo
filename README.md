@@ -36,3 +36,10 @@ PYTHONPATH=src python3 -m aramid_bath_align.cli serve --host 0.0.0.0 --port 8000
 - `POST /api/v1/aramid/batches`：提交凝固浴张力批次并执行对齐累积、风险裁决与审计提交
 - `POST /api/v1/aramid/policies/rollback`：回滚规则版本至指定修订号并冻结旧版本滞留批次
 - `GET /api/v1/aramid/audit`：查询对账审计流水与批次冻结状态
+- `POST /api/v1/aramid/trials`：安装（或覆盖）批次入口影子试算候选规则（不改变活跃规则）
+- `GET /api/v1/aramid/trials`：查询候选规则、累计证据与最近一次试算结果
+- `POST /api/v1/aramid/trials/takeover`：在证据达门禁时原子接管候选规则；失败保留旧版
+
+## 新规则批次入口试算
+
+候选规则以影子模式在批次入口试跑：正式权重更新与补加裁决始终走旧版规则，影子结果只作为 `shadow_bath_action` / `shadow_risk_score` 建议对外展示。系统按证据（批次数、少见工况见证数、风险下降、误报下降）判断何时接管；接管以乐观锁修订号原子发布，失败即回退旧版。1000 条读数的试算峰值内存与耗时均受测试约束不超过现网基线四倍。详见 [docs/SPEC.md](docs/SPEC.md) 第 4 节。

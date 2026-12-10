@@ -42,3 +42,26 @@
 
 ### `GET /api/v1/aramid/audit`
 返回按序列逆序排列的审计流水、批次状态与被隔离纺位记录。
+
+## 4. 新规则批次入口影子试算
+
+- **两条规则并行**：批次成功提交后，入口用已切片的同一批数据再跑一遍候选规则，只产出 `shadow_bath_action`（补加建议）与 `shadow_risk_score`（风险分）。`bath_action`、权重更新、检查点与审计提交全部仍由现网（旧版）规则决定，候选规则不改变活跃规则与物理补加。
+- **误报对照**：同时对旧版与候选的 `REPLENISH_DMSO` 建议做误报判定——若观测到的 `break_risk_label` 均值低于该规则自身的 `replenish_threshold`，则记为一次误报，分别累计到 `incumbent_false_positives` 与 `shadow_false_positives`。
+- **证据累积**：每个候选规则持久化累计批次数、少见工况见证数、两版风险分之和、两版误报数，以及最近批次号。
+- **接管门禁**（`TrialPolicy`，全满足才接管）：
+  1. 试算批次数 ≥ `min_batches`；
+  2. 少见工况见证数 ≥ `min_rare_witnesses`（`max_tension_z ≥ long_tail_z` 或风险分 ≥ `rare_risk_threshold`）；
+  3. `mean(旧版风险) - mean(候选风险) ≥ min_risk_edge`；
+  4. 候选自身误报数 ≤ `max_shadow_false_positives`；
+  5. 旧版误报数 - 候选误报数 ≥ `min_false_positive_reduction`。
+- **接管语义**：门禁满足时，在完成本批次正式提交后，以 `expected_revision = 本批提交后的修订号` 原子发布候选规则；权重向量与步进号原样继承自当前检查点。若并发指针已移动或发布失败，捕获冲突并写入 `TRIAL_TAKEOVER_ABORTED` 审计事件，旧版规则继续生效。
+- **候选绑定**：候选规则绑定于安装时的现网版本；现网规则一旦被人工发布/回滚替换，候选自动停止试算（不再对该批次生效），直到重新安装。
+
+### `POST /api/v1/aramid/trials`
+请求体包含 `rule`（`BathRuleSpec` 字段映射）与可选 `ts_ms`。安装（或覆盖）唯一一个影子候选，不改变活跃规则；返回 `TrialStatus`。
+
+### `GET /api/v1/aramid/trials`
+返回 `candidate_installed`、`candidate_rule`、累计 `evidence` 与最近一次 `last_outcome`。
+
+### `POST /api/v1/aramid/trials/takeover`
+请求体可含 `expected_revision` 与 `ts_ms`。证据未达门禁时返回 `409 not_ready`；达门禁且原子发布成功时返回 `200`、新修订号与新规则版本。失败时活跃规则保持旧版。

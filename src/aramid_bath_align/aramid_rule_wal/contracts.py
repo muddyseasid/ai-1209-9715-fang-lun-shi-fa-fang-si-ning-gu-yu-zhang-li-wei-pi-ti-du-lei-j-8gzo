@@ -1,6 +1,6 @@
 """Data contracts and errors for the aramid rule WAL ledger."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 
 
 class LedgerConflictError(RuntimeError):
@@ -29,6 +29,12 @@ class BathRuleSpec:
     ref_temp_c: float = 65.0
     ref_dmso_pct: float = 68.0
     created_at_ms: int = 0
+
+    @classmethod
+    def from_mapping(cls, raw: dict[str, object]) -> "BathRuleSpec":
+        """Build a rule spec from a mapping, ignoring unknown keys."""
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in raw.items() if k in known})  # type: ignore[arg-type]
 
     def validate(self) -> None:
         if not self.version_id.strip():
@@ -105,3 +111,43 @@ class AuditEntry:
     batch_id: str
     summary: dict[str, object]
     created_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class TrialCandidateRecord:
+    """Persisted shadow candidate rule awaiting evidence-based promotion."""
+
+    candidate_version: str
+    incumbent_version: str
+    rule: BathRuleSpec
+    status: str = "TRIAL"
+    created_at_ms: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class TrialEvidence:
+    """Accumulated shadow evidence for one candidate rule."""
+
+    candidate_rule_version: str
+    incumbent_rule_version: str
+    incumbent_revision: int
+    batches_seen: int = 0
+    rare_witnesses: int = 0
+    incumbent_risk_sum: float = 0.0
+    shadow_risk_sum: float = 0.0
+    incumbent_false_positives: int = 0
+    shadow_false_positives: int = 0
+    last_batch_id: str = ""
+    created_at_ms: int = 0
+
+    def mean_incumbent_risk(self) -> float:
+        return self.incumbent_risk_sum / self.batches_seen if self.batches_seen else 0.0
+
+    def mean_shadow_risk(self) -> float:
+        return self.shadow_risk_sum / self.batches_seen if self.batches_seen else 0.0
+
+    def risk_edge(self) -> float:
+        return self.mean_incumbent_risk() - self.mean_shadow_risk()
+
+    def false_positive_reduction(self) -> int:
+        return self.incumbent_false_positives - self.shadow_false_positives

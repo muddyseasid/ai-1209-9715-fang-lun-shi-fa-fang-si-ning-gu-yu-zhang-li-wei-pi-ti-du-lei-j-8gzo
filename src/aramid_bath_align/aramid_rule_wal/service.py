@@ -1,6 +1,7 @@
 """SQLite WAL ledger implementation for versioned rules, checkpoints, and rollbacks."""
 
 from contextlib import contextmanager
+from dataclasses import asdict
 import json
 from pathlib import Path
 import sqlite3
@@ -15,6 +16,8 @@ from aramid_bath_align.aramid_rule_wal.contracts import (
     LedgerSnapshot,
     LedgerValidationError,
     RollbackResult,
+    TrialCandidateRecord,
+    TrialEvidence,
 )
 
 _SCHEMA_SQL = """
@@ -43,6 +46,25 @@ CREATE TABLE IF NOT EXISTS audit_journal (
 );
 CREATE TABLE IF NOT EXISTS active_pointer (
     id INTEGER PRIMARY KEY CHECK (id = 1), current_revision INTEGER NOT NULL, active_rule_version TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trial_candidates (
+    candidate_version TEXT PRIMARY KEY, incumbent_version TEXT NOT NULL,
+    rule_json TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trial_evidence (
+    candidate_version TEXT PRIMARY KEY, incumbent_version TEXT NOT NULL,
+    batches_seen INTEGER NOT NULL, rare_witnesses INTEGER NOT NULL,
+    incumbent_risk_sum REAL NOT NULL, shadow_risk_sum REAL NOT NULL,
+    incumbent_false_positives INTEGER NOT NULL, shadow_false_positives INTEGER NOT NULL,
+    last_batch_id TEXT NOT NULL, created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS trial_outcomes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, batch_id TEXT NOT NULL, candidate_version TEXT NOT NULL,
+    incumbent_version TEXT NOT NULL, official_action TEXT NOT NULL, shadow_action TEXT NOT NULL,
+    incumbent_risk REAL NOT NULL, shadow_risk REAL NOT NULL, is_rare INTEGER NOT NULL,
+    official_false_positive INTEGER NOT NULL, shadow_false_positive INTEGER NOT NULL,
+    valid_count INTEGER NOT NULL, elapsed_ms REAL NOT NULL, peak_memory_kib REAL NOT NULL,
+    created_at_ms INTEGER NOT NULL
 );
 """
 
@@ -325,6 +347,250 @@ class RuleWalLedger:
         with self._connect() as conn:
             row = conn.execute("SELECT status FROM batch_registry WHERE batch_id = ?", (batch_id,)).fetchone()
             return row is not None and str(row["status"]) in {"FROZEN_STALE", "RETRACTED"}
+
+    # ------------------------------------------------------------------
+    # Shadow trial candidate / evidence / takeover persistence
+    # ------------------------------------------------------------------
+
+    def install_trial_candidate(self, rule: BathRuleSpec, incumbent_version: str, ts_ms: int = 0) -> TrialCandidateRecord:
+        """Register a candidate rule for shadow trials without activating it."""
+        rule.validate()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                snap = self.get_snapshot()
+                if rule.version_id == snap.rule_version:
+                    raise LedgerValidationError("candidate rule must differ from the active rule version")
+                # Only one candidate may hold the trial slot at a time.
+                conn.execute(
+                    "UPDATE trial_candidates SET status = 'SUPERSEDED' "
+                    "WHERE status = 'TRIAL' AND candidate_version != ?",
+                    (rule.version_id,),
+                )
+                conn.execute(
+                    "INSERT INTO trial_candidates (candidate_version, incumbent_version, rule_json, status, created_at_ms) "
+                    "VALUES (?, ?, ?, 'TRIAL', ?) "
+                    "ON CONFLICT(candidate_version) DO UPDATE SET incumbent_version=excluded.incumbent_version, "
+                    "rule_json=excluded.rule_json, status=excluded.status, created_at_ms=excluded.created_at_ms",
+                    (rule.version_id, incumbent_version, json.dumps(asdict(rule)), ts_ms),
+                )
+                conn.execute(
+                    "INSERT INTO trial_evidence (candidate_version, incumbent_version, batches_seen, rare_witnesses, "
+                    "incumbent_risk_sum, shadow_risk_sum, incumbent_false_positives, shadow_false_positives, "
+                    "last_batch_id, created_at_ms) "
+                    "VALUES (?, ?, 0, 0, 0.0, 0.0, 0, 0, '', ?) "
+                    "ON CONFLICT(candidate_version) DO UPDATE SET incumbent_version=excluded.incumbent_version, "
+                    "batches_seen=0, rare_witnesses=0, incumbent_risk_sum=0.0, shadow_risk_sum=0.0, "
+                    "incumbent_false_positives=0, shadow_false_positives=0, last_batch_id='', "
+                    "created_at_ms=excluded.created_at_ms",
+                    (rule.version_id, incumbent_version, ts_ms),
+                )
+                conn.execute(
+                    "INSERT INTO audit_journal (event_type, revision, rule_version, batch_id, summary_json, created_at_ms) "
+                    "VALUES ('TRIAL_INSTALL', ?, ?, '', ?, ?)",
+                    (snap.revision, incumbent_version, json.dumps({"candidate": rule.version_id}), ts_ms),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return TrialCandidateRecord(rule.version_id, incumbent_version, rule, "TRIAL", ts_ms)
+
+    def active_trial_candidate(self) -> TrialCandidateRecord | None:
+        """Return the installed trial candidate, if any."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM trial_candidates WHERE status = 'TRIAL' ORDER BY created_at_ms DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return None
+            return TrialCandidateRecord(
+                candidate_version=str(row["candidate_version"]),
+                incumbent_version=str(row["incumbent_version"]),
+                rule=BathRuleSpec.from_mapping(dict(json.loads(row["rule_json"]))),
+                status=str(row["status"]),
+                created_at_ms=int(row["created_at_ms"]),
+            )
+
+    def record_trial_evidence(
+        self,
+        candidate_version: str,
+        incumbent_rule_version: str,
+        incumbent_revision: int,
+        incumbent_risk: float,
+        shadow_risk: float,
+        is_rare: bool,
+        batch_id: str,
+        official_false_positive: bool,
+        shadow_false_positive: bool,
+        ts_ms: int = 0,
+    ) -> TrialEvidence:
+        """Accumulate one shadow trial observation into durable evidence."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM trial_evidence WHERE candidate_version = ?", (candidate_version,)
+                ).fetchone()
+                if row is None:
+                    raise LedgerValidationError(f"candidate {candidate_version!r} has no trial evidence slot")
+                if str(row["incumbent_version"]) != incumbent_rule_version:
+                    raise LedgerConflictError(
+                        f"candidate {candidate_version!r} is bound to incumbent "
+                        f"{row['incumbent_version']!r}, not {incumbent_rule_version!r}"
+                    )
+                batches = int(row["batches_seen"]) + 1
+                rare = int(row["rare_witnesses"]) + (1 if is_rare else 0)
+                inc_fp = int(row["incumbent_false_positives"]) + (1 if official_false_positive else 0)
+                shd_fp = int(row["shadow_false_positives"]) + (1 if shadow_false_positive else 0)
+                inc_sum = float(row["incumbent_risk_sum"]) + float(incumbent_risk)
+                shd_sum = float(row["shadow_risk_sum"]) + float(shadow_risk)
+                conn.execute(
+                    "UPDATE trial_evidence SET batches_seen = ?, rare_witnesses = ?, incumbent_risk_sum = ?, "
+                    "shadow_risk_sum = ?, incumbent_false_positives = ?, shadow_false_positives = ?, "
+                    "last_batch_id = ?, incumbent_version = ?, created_at_ms = ? WHERE candidate_version = ?",
+                    (batches, rare, inc_sum, shd_sum, inc_fp, shd_fp, batch_id, incumbent_rule_version, ts_ms, candidate_version),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return TrialEvidence(
+            candidate_rule_version=candidate_version,
+            incumbent_rule_version=incumbent_rule_version,
+            incumbent_revision=incumbent_revision,
+            batches_seen=batches,
+            rare_witnesses=rare,
+            incumbent_risk_sum=inc_sum,
+            shadow_risk_sum=shd_sum,
+            incumbent_false_positives=inc_fp,
+            shadow_false_positives=shd_fp,
+            last_batch_id=batch_id,
+            created_at_ms=ts_ms,
+        )
+
+    def get_trial_evidence(self, candidate_version: str, incumbent_revision: int = 0) -> TrialEvidence | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM trial_evidence WHERE candidate_version = ?", (candidate_version,)
+            ).fetchone()
+            if row is None:
+                return None
+            return TrialEvidence(
+                candidate_rule_version=str(row["candidate_version"]),
+                incumbent_rule_version=str(row["incumbent_version"]),
+                incumbent_revision=incumbent_revision,
+                batches_seen=int(row["batches_seen"]),
+                rare_witnesses=int(row["rare_witnesses"]),
+                incumbent_risk_sum=float(row["incumbent_risk_sum"]),
+                shadow_risk_sum=float(row["shadow_risk_sum"]),
+                incumbent_false_positives=int(row["incumbent_false_positives"]),
+                shadow_false_positives=int(row["shadow_false_positives"]),
+                last_batch_id=str(row["last_batch_id"]),
+                created_at_ms=int(row["created_at_ms"]),
+            )
+
+    def record_trial_outcome(self, outcome_summary: dict[str, object], ts_ms: int = 0) -> int:
+        """Persist the latest per-batch shadow outcome for audit / inspection."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = conn.execute(
+                    "INSERT INTO trial_outcomes (batch_id, candidate_version, incumbent_version, official_action, "
+                    "shadow_action, incumbent_risk, shadow_risk, is_rare, official_false_positive, "
+                    "shadow_false_positive, valid_count, elapsed_ms, peak_memory_kib, created_at_ms) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        str(outcome_summary.get("batch_id", "")),
+                        str(outcome_summary.get("candidate_rule_version", "")),
+                        str(outcome_summary.get("incumbent_rule_version", "")),
+                        str(outcome_summary.get("official_bath_action", "")),
+                        str(outcome_summary.get("shadow_bath_action", "")),
+                        float(outcome_summary.get("incumbent_risk_score", 0.0)),
+                        float(outcome_summary.get("shadow_risk_score", 0.0)),
+                        1 if outcome_summary.get("is_rare_condition") else 0,
+                        1 if outcome_summary.get("official_false_positive") else 0,
+                        1 if outcome_summary.get("shadow_false_positive") else 0,
+                        int(outcome_summary.get("valid_count", 0)),
+                        float(outcome_summary.get("elapsed_ms", 0.0)),
+                        float(outcome_summary.get("peak_memory_kib", 0.0)),
+                        ts_ms,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return int(cur.lastrowid)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def last_trial_outcome(self) -> dict[str, object] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM trial_outcomes ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            return None if row is None else dict(row)
+
+    def promote_trial_candidate(
+        self,
+        candidate_version: str,
+        expected_revision: int | None = None,
+        ts_ms: int = 0,
+    ) -> LedgerSnapshot:
+        """Atomically publish the candidate rule, preserve step state, and rebind evidence.
+
+        Weight vectors and step index are carried over unchanged from the current
+        active checkpoint, exactly like :meth:`publish_rule`. This method differs
+        in that it also retires the candidate, and it fails closed if the active
+        pointer moved since the evidence was gathered.
+        """
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cand = conn.execute(
+                    "SELECT * FROM trial_candidates WHERE candidate_version = ?", (candidate_version,)
+                ).fetchone()
+                if cand is None:
+                    raise LedgerValidationError(f"candidate {candidate_version!r} is not installed")
+                ptr = conn.execute("SELECT current_revision, active_rule_version FROM active_pointer WHERE id = 1").fetchone()
+                cur_rev = int(ptr["current_revision"])
+                if expected_revision is not None and expected_revision != cur_rev:
+                    raise LedgerConflictError(
+                        f"expected revision {expected_revision}, active revision is {cur_rev}"
+                    )
+                rule = BathRuleSpec.from_mapping(dict(json.loads(cand["rule_json"])))
+                rule.validate()
+                ckpt = conn.execute(
+                    "SELECT step_index, weights_json, quarantined_lanes_json FROM ledger_checkpoints WHERE revision = ?",
+                    (cur_rev,),
+                ).fetchone()
+                self._upsert_rule_row(conn, rule)
+                cur = conn.execute(
+                    "INSERT INTO ledger_checkpoints (rule_version, step_index, weights_json, "
+                    "quarantined_lanes_json, batch_id, idempotency_key, payload_digest, status, "
+                    "parent_revision, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)",
+                    (
+                        rule.version_id, int(ckpt["step_index"]), ckpt["weights_json"], ckpt["quarantined_lanes_json"],
+                        f"trial-promote-{rule.version_id}-{cur_rev + 1}",
+                        f"trial-promote:{rule.version_id}:{cur_rev}", f"trial-promote:{rule.version_id}",
+                        cur_rev, ts_ms,
+                    ),
+                )
+                new_rev = int(cur.lastrowid)
+                conn.execute("UPDATE active_pointer SET current_revision = ?, active_rule_version = ? WHERE id = 1", (new_rev, rule.version_id))
+                conn.execute(
+                    "UPDATE trial_candidates SET status = 'PROMOTED', created_at_ms = ? WHERE candidate_version = ?",
+                    (ts_ms, candidate_version),
+                )
+                conn.execute(
+                    "INSERT INTO audit_journal (event_type, revision, rule_version, batch_id, summary_json, created_at_ms) "
+                    "VALUES ('TRIAL_TAKEOVER', ?, ?, '', ?, ?)",
+                    (new_rev, rule.version_id, json.dumps({"parent_revision": cur_rev, "previous_rule": str(ptr["active_rule_version"])}), ts_ms),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return self.get_snapshot()
 
     def list_batches(self, limit: int = 50) -> list[dict[str, object]]:
         with self._connect() as conn:

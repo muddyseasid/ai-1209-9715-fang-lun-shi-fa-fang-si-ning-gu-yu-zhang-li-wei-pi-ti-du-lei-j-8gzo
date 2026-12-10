@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from urllib.parse import parse_qs, urlparse
 
-from aramid_bath_align.aramid_rule_wal.contracts import LedgerConflictError, LedgerValidationError
+from aramid_bath_align.aramid_rule_wal.contracts import BathRuleSpec, LedgerConflictError, LedgerValidationError
 from aramid_bath_align.aramid_rule_wal.service import RuleWalLedger
 from aramid_bath_align.bath_decimal_red.contracts import ReductionVersionError
 from aramid_bath_align.coag_batch_ingest.contracts import WindowBoundaryError
@@ -22,6 +22,9 @@ REGISTERED_ROUTES = (
     "POST /api/v1/aramid/batches",
     "POST /api/v1/aramid/policies/rollback",
     "GET /api/v1/aramid/audit",
+    "POST /api/v1/aramid/trials",
+    "GET /api/v1/aramid/trials",
+    "POST /api/v1/aramid/trials/takeover",
 )
 
 
@@ -78,6 +81,55 @@ def dispatch_http(
             return HTTPStatus.BAD_REQUEST, {"error": "invalid_limit"}
         view = auditor.get_audit_view(limit=limit)
         return HTTPStatus.OK, asdict(view)
+
+    if upper_method == "POST" and path == "/api/v1/aramid/trials":
+        try:
+            payload = _decode_json(raw_body)
+            if not isinstance(payload.get("rule"), dict):
+                raise ValueError("rule must be a JSON object")
+            rule = BathRuleSpec.from_mapping(dict(payload["rule"]))
+            auditor.install_trial_candidate(rule, ts_ms=int(payload.get("ts_ms", 0)))
+            return HTTPStatus.OK, asdict(auditor.trial_status())
+        except LedgerConflictError as exc:
+            return HTTPStatus.CONFLICT, {"error": "conflict", "message": str(exc)}
+        except (LedgerValidationError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "message": str(exc)}
+
+    if upper_method == "GET" and path == "/api/v1/aramid/trials":
+        return HTTPStatus.OK, asdict(auditor.trial_status())
+
+    if upper_method == "POST" and path == "/api/v1/aramid/trials/takeover":
+        try:
+            payload = _decode_json(raw_body)
+            snap = auditor.ledger.get_snapshot()
+            candidate = auditor.ledger.active_trial_candidate()
+            if candidate is None:
+                return HTTPStatus.CONFLICT, {"error": "conflict", "message": "no trial candidate installed"}
+            evidence = auditor.ledger.get_trial_evidence(candidate.candidate_version, incumbent_revision=snap.revision)
+            decision = auditor.trial_decision(evidence, candidate.candidate_version)
+            if not decision.ready:
+                return HTTPStatus.CONFLICT, {
+                    "error": "not_ready",
+                    "message": decision.reason,
+                    "decision": asdict(decision),
+                }
+            expected = payload.get("expected_revision")
+            promoted = auditor.ledger.promote_trial_candidate(
+                candidate.candidate_version,
+                expected_revision=None if expected is None else int(expected),
+                ts_ms=int(payload.get("ts_ms", 0)),
+            )
+            return HTTPStatus.OK, {
+                "promoted": True,
+                "revision": promoted.revision,
+                "rule_version": promoted.rule_version,
+                "weights": list(promoted.weights),
+                "decision": asdict(decision),
+            }
+        except LedgerConflictError as exc:
+            return HTTPStatus.CONFLICT, {"error": "conflict", "message": str(exc)}
+        except (LedgerValidationError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": "bad_request", "message": str(exc)}
 
     if upper_method == "POST" and path == "/api/v1/aramid/batches":
         try:

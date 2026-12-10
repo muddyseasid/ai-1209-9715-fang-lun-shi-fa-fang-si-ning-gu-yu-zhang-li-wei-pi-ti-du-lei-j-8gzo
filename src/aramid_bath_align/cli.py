@@ -28,7 +28,7 @@ def load_default_config(config_path: str | None = None) -> dict[str, object]:
 
 
 def run_demo_workflow(db_path: str = ":memory:") -> dict[str, object]:
-    """Execute end-to-end aramid bath alignment demo with version propagation and rollback."""
+    """Execute end-to-end aramid bath alignment demo with shadow trials and rollback."""
     cfg = load_default_config()
     init_weights = tuple(float(x) for x in cfg.get("initial_weights", (0.12, -0.08, 0.15, 0.05)))
     rule_v1 = BathRuleSpec(
@@ -53,6 +53,22 @@ def run_demo_workflow(db_path: str = ":memory:") -> dict[str, object]:
                 batch_size=5,
             )
         )
+        # Install a shadow candidate: advisory risk/suggestion only. The official
+        # verdict above and below continues to come from the incumbent rule.
+        candidate_cfg = dict(cfg.get("trial_candidate", {}))
+        if candidate_cfg:
+            auditor.install_trial_candidate(BathRuleSpec.from_mapping(candidate_cfg), ts_ms=base_ts)
+        rows_t = build_synthetic_bath_records(count=10, seed=303, base_ts_ms=base_ts + 55_000)
+        rep_trial = auditor.process_batch(
+            BatchProcessRequest(
+                batch_id="demo-batch-trial",
+                idempotency_key="demo-idem-trial",
+                records=rows_t,
+                window_start_ms=base_ts + 55_000,
+                window_end_ms=base_ts + 70_000,
+                batch_size=5,
+            )
+        )
         snap = ledger.get_snapshot()
         rule_v2 = BathRuleSpec(version_id="bath-v2.0", draw_scale=1.18, base_lr=0.06)
         ledger.publish_rule(rule_v2, expected_revision=snap.revision)
@@ -74,6 +90,8 @@ def run_demo_workflow(db_path: str = ":memory:") -> dict[str, object]:
         )
         return {
             "batch_01": asdict(rep_a),
+            "batch_trial": asdict(rep_trial),
+            "trial_status": asdict(auditor.trial_status()),
             "batch_02": asdict(rep_b),
             "rollback": asdict(rb),
             "final_snapshot": {
