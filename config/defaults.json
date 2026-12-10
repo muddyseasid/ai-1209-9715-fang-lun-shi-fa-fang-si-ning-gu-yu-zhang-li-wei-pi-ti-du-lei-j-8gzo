@@ -1,0 +1,16 @@
+{
+  "feature_dim": 4,
+  "default_rule_version": "bath-v1.0",
+  "late_grace_ms": 1500,
+  "min_scale_floor": 1e-6,
+  "l2_reg": 0.01,
+  "base_lr": 0.08,
+  "lr_decay": 0.02,
+  "clip_norm": 1.5,
+  "replenish_threshold": 0.62,
+  "dilute_threshold": 0.32,
+  "quarantine_z": 4.2,
+  "long_tail_z": 2.4,
+  "decimal_prec": 34,
+  "initial_weights": [0.12, -0.08, 0.15, 0.05]
+}
